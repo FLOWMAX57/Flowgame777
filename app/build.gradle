@@ -1,0 +1,13 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'net.flowmax.boost'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'net.flowmax.boost'
+        minSdk 24
+        targetSdk 33
+        versionCode Integer.parseInt(System.getenv('RUN_NUMBER') ?: '1')
+        versionName '1.0.' + (System.getenv('RUN_NUMBER') ?: '1')
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_11; targetCompatibility JavaVersion.VERSION_11 }
+}
