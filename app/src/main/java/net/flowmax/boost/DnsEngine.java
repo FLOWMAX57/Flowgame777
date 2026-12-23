@@ -33,9 +33,9 @@ final class DnsEngine {
     private volatile String[] order = UPSTREAMS.clone();
     private volatile Protector protector;
 
-    private static final class Entry { final byte[] data; final long expires; Entry(byte[] d, long e) { data = d; expires = e; } }
-    private final Map<String, Entry> cache = new LinkedHashMap<String, Entry>(256, .75f, true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<String, Entry> e) { return size() > MAX_ENTRIES; }
+    private static final class CacheEntry { final byte[] data; final long expires; CacheEntry(byte[] d, long e) { data = d; expires = e; } }
+    private final Map<String, CacheEntry> cache = new LinkedHashMap<String, CacheEntry>(256, .75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, CacheEntry> e) { return size() > MAX_ENTRIES; }
     };
 
     static synchronized DnsEngine get(Context c) {
@@ -81,7 +81,7 @@ final class DnsEngine {
         String key = host + "/" + qtype;
         long now = System.currentTimeMillis();
         synchronized (cache) {
-            Entry e = cache.get(key);
+            CacheEntry e = cache.get(key);
             if (e != null) {
                 if (e.expires > now) {
                     hits.incrementAndGet();
@@ -96,7 +96,7 @@ final class DnsEngine {
         byte[] resp = forward(q);
         if (resp == null) { failures.incrementAndGet(); return null; }
         int ttl = cacheTtl(resp);
-        if (ttl > 0) synchronized (cache) { cache.put(key, new Entry(resp, now + ttl * 1000L)); }
+        if (ttl > 0) synchronized (cache) { cache.put(key, new CacheEntry(resp, now + ttl * 1000L)); }
         return resp;
     }
 
