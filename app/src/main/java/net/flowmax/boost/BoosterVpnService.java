@@ -5,27 +5,42 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * VPN محلي: بس طلبات الـDNS (10.77.0.1) بتدخل التطبيق، وباقي النت بيمشي طبيعي بدون مرور علينا.
+ * بنعرّف النظام بالشبكة الأصلية (setUnderlyingNetworks) عشان تطبيقات قوقل وPlay Store تعتبر النت شغال.
  */
 public class BoosterVpnService extends VpnService {
     static final String ACTION_STOP = "net.flowmax.boost.STOP";
     private static final String VIRTUAL_DNS = "10.77.0.1";
+    private static final AtomicInteger IP_ID = new AtomicInteger();
     static volatile boolean running = false;
 
     private ParcelFileDescriptor tun;
-    private Thread reader, bench;
+    private Thread bench;
     private ExecutorService pool;
     private DnsEngine engine;
+    private ConnectivityManager cm;
+    private ConnectivityManager.NetworkCallback netCb;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable netChanged = this::onNetworkChanged;
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) { shutdown(); return START_NOT_STICKY; }
@@ -35,25 +50,48 @@ public class BoosterVpnService extends VpnService {
 
     private void startVpn() {
         startForeground(1, buildNotification());
+        cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         engine = DnsEngine.get(this);
-        engine.setProtector(this::protect);
         DnsEngine.blockEnabled = getSharedPreferences("boost", MODE_PRIVATE).getBoolean("block", true);
+        List<String> isp = DnsEngine.ispDns(this);          // قبل ما نشغّل الـVPN
+        Network under = DnsEngine.findUnderlying(cm);
         try {
-            tun = new Builder().setSession("تسريع الشبكة").addAddress("10.77.0.2", 32)
-                    .addDnsServer(VIRTUAL_DNS).addRoute(VIRTUAL_DNS, 32).setMtu(1500).establish();
+            Builder b = new Builder().setSession("تسريع الشبكة").addAddress("10.77.0.2", 32)
+                    .addDnsServer(VIRTUAL_DNS).addRoute(VIRTUAL_DNS, 32).setMtu(1500).setBlocking(true);
+            tun = b.establish();
         } catch (Exception e) { tun = null; }
         if (tun == null) { shutdown(); return; }
+        try { if (under != null) setUnderlyingNetworks(new Network[]{under}); } catch (Exception ignored) { }
+        engine.start(this::protect, isp);
         running = true;
-        pool = Executors.newFixedThreadPool(6);
-        reader = new Thread(this::readLoop, "dns-reader");
-        reader.start();
+        pool = Executors.newFixedThreadPool(4);
+        new Thread(this::readLoop, "dns-reader").start();
         bench = new Thread(() -> {
             while (running) {
                 engine.benchmark();
-                try { Thread.sleep(10 * 60 * 1000L); } catch (InterruptedException e) { return; }
+                try { Thread.sleep(30 * 60 * 1000L); } catch (InterruptedException e) { return; }
             }
         }, "dns-bench");
         bench.start();
+        try {
+            netCb = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network n) { schedule(); }
+                @Override public void onLost(Network n) { schedule(); }
+            };
+            cm.registerNetworkCallback(new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), netCb);
+        } catch (Exception ignored) { }
+    }
+
+    private void schedule() { handler.removeCallbacks(netChanged); handler.postDelayed(netChanged, 2000); }
+
+    /** الشبكة اتغيرت (واي فاي ↔ بيانات): نعيد السوكتات والقياس. */
+    private void onNetworkChanged() {
+        if (!running) return;
+        final Network under = DnsEngine.findUnderlying(cm);
+        try { setUnderlyingNetworks(under == null ? null : new Network[]{under}); } catch (Exception ignored) { }
+        engine.start(this::protect, DnsEngine.ispDns(this));
+        engine.clearCache();
+        new Thread(() -> engine.benchmark(), "dns-bench-net").start();
     }
 
     private void readLoop() {
@@ -74,36 +112,50 @@ public class BoosterVpnService extends VpnService {
                 final byte[] srcIp = Arrays.copyOfRange(buf, 12, 16);
                 final byte[] dstIp = Arrays.copyOfRange(buf, 16, 20);
                 final byte sp0 = buf[ihl], sp1 = buf[ihl + 1];
-                pool.execute(() -> {
-                    byte[] resp = engine.resolve(payload);
-                    if (resp == null) return;
-                    byte[] pkt = buildPacket(dstIp, srcIp, sp0, sp1, resp);
-                    try { synchronized (out) { out.write(pkt); } } catch (Exception ignored) { }
-                });
+                try {
+                    pool.execute(() -> {
+                        byte[] resp = engine.resolve(payload);
+                        if (resp == null) return;
+                        List<byte[]> pkts = buildPackets(dstIp, srcIp, sp0, sp1, resp);
+                        try { synchronized (out) { for (byte[] p : pkts) out.write(p); } } catch (Exception ignored) { }
+                    });
+                } catch (Exception rejected) { break; }
             }
         } catch (Exception ignored) {
         }
         if (running) shutdown();
     }
 
-    /** يبني حزمة IPv4/UDP رد: المصدر = سيرفر الـDNS الوهمي، الوجهة = التطبيق اللي سأل. */
-    private static byte[] buildPacket(byte[] src, byte[] dst, byte dp0, byte dp1, byte[] data) {
-        int total = 28 + data.length;
-        byte[] p = new byte[total];
-        p[0] = 0x45; p[2] = (byte) (total >> 8); p[3] = (byte) total;
-        p[6] = 0x40; p[8] = 64; p[9] = 17;
-        System.arraycopy(src, 0, p, 12, 4);
-        System.arraycopy(dst, 0, p, 16, 4);
-        int sum = 0;
-        for (int i = 0; i < 20; i += 2) sum += ((p[i] & 0xff) << 8) | (p[i + 1] & 0xff);
-        while ((sum >> 16) != 0) sum = (sum & 0xffff) + (sum >> 16);
-        sum = ~sum & 0xffff;
-        p[10] = (byte) (sum >> 8); p[11] = (byte) sum;
-        p[20] = 0; p[21] = 53; p[22] = dp0; p[23] = dp1;
+    /** حزمة (أو حزم متجزئة لو الرد أكبر من 1500) IPv4/UDP: المصدر = الـDNS الوهمي، الوجهة = التطبيق اللي سأل. */
+    private static List<byte[]> buildPackets(byte[] src, byte[] dst, byte dp0, byte dp1, byte[] data) {
         int ulen = 8 + data.length;
-        p[24] = (byte) (ulen >> 8); p[25] = (byte) ulen;
-        System.arraycopy(data, 0, p, 28, data.length);
-        return p;
+        byte[] udp = new byte[ulen];
+        udp[1] = 53; udp[2] = dp0; udp[3] = dp1;
+        udp[4] = (byte) (ulen >> 8); udp[5] = (byte) ulen;
+        System.arraycopy(data, 0, udp, 8, data.length);
+        List<byte[]> out = new ArrayList<>();
+        int id = IP_ID.incrementAndGet() & 0xffff;
+        for (int off = 0; off < ulen; ) {
+            int n = Math.min(1480, ulen - off);
+            boolean more = off + n < ulen;
+            byte[] p = new byte[20 + n];
+            p[0] = 0x45; p[2] = (byte) (p.length >> 8); p[3] = (byte) p.length;
+            p[4] = (byte) (id >> 8); p[5] = (byte) id;
+            int fo = (off / 8) | (more ? 0x2000 : 0);
+            p[6] = (byte) (fo >> 8); p[7] = (byte) fo;
+            p[8] = 64; p[9] = 17;
+            System.arraycopy(src, 0, p, 12, 4);
+            System.arraycopy(dst, 0, p, 16, 4);
+            int sum = 0;
+            for (int i = 0; i < 20; i += 2) sum += ((p[i] & 0xff) << 8) | (p[i + 1] & 0xff);
+            while ((sum >> 16) != 0) sum = (sum & 0xffff) + (sum >> 16);
+            sum = ~sum & 0xffff;
+            p[10] = (byte) (sum >> 8); p[11] = (byte) sum;
+            System.arraycopy(udp, off, p, 20, n);
+            out.add(p);
+            off += n;
+        }
+        return out;
     }
 
     private Notification buildNotification() {
@@ -116,14 +168,18 @@ public class BoosterVpnService extends VpnService {
             b = new Notification.Builder(this);
         }
         PendingIntent pi = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        return b.setContentTitle("تسريع الشبكة شغّال").setContentText("DNS سريع مع كاش وحجب إعلانات")
+        return b.setContentTitle("تسريع الشبكة شغّال").setContentText("DNS سريع مع كاش")
                 .setSmallIcon(android.R.drawable.ic_dialog_info).setContentIntent(pi).setOngoing(true).build();
     }
 
     private void shutdown() {
         running = false;
+        handler.removeCallbacks(netChanged);
+        try { if (netCb != null && cm != null) cm.unregisterNetworkCallback(netCb); } catch (Exception ignored) { }
+        netCb = null;
         if (bench != null) bench.interrupt();
         if (pool != null) pool.shutdownNow();
+        if (engine != null) engine.stop();
         try { if (tun != null) tun.close(); } catch (Exception ignored) { }
         tun = null;
         stopForeground(true);

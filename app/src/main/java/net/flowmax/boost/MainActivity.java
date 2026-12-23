@@ -42,7 +42,7 @@ public class MainActivity extends Activity {
 
         TextView title = text("تسريع الشبكة", 26, "#ffffff", true);
         root.addView(title);
-        root.addView(text("DNS أسرع، كاش، وحجب إعلانات. باقي النت ما بيمر علينا.", 14, "#8b949e", false));
+        root.addView(text("DNS أسرع وكاش. خدمات قوقل وPlay Store وYouTube ما بتتأثر. باقي النت ما بيمر علينا.", 14, "#8b949e", false));
 
         status = text("", 20, "#ffffff", true);
         status.setPadding(0, dp(28), 0, dp(12));
@@ -59,7 +59,7 @@ public class MainActivity extends Activity {
 
         final SharedPreferences sp = getSharedPreferences("boost", MODE_PRIVATE);
         CheckBox block = new CheckBox(this);
-        block.setText("حجب الإعلانات والمتتبعات");
+        block.setText("حجب الإعلانات والمتتبعات (ما بيمس قوقل)");
         block.setTextColor(Color.parseColor("#c9d1d9"));
         block.setChecked(sp.getBoolean("block", true));
         block.setOnCheckedChangeListener((v, on) -> { sp.edit().putBoolean("block", on).apply(); DnsEngine.blockEnabled = on; });
@@ -114,7 +114,10 @@ public class MainActivity extends Activity {
         test.setEnabled(false);
         speed.setText("جاري القياس…");
         new Thread(() -> {
-            final List<String> r = DnsEngine.get(this).benchmark();
+            DnsEngine eng = DnsEngine.get(this);
+            boolean temp = eng.ensureStarted();
+            final List<String> r = eng.benchmark();
+            if (temp) eng.stop();
             ui.post(() -> {
                 StringBuilder sb = new StringBuilder("الأسرع أولاً:\n");
                 for (String s : r) sb.append(s).append('\n');
